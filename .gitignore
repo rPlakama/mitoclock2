@@ -1,0 +1,8 @@
+build/
+.arduino15/
+.direnv/
+result
+result-*
+*.hex
+*.elf
+*.bin

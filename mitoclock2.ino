@@ -8,7 +8,7 @@
 //  - Filtro de mediana (3 amostras) + recuperação automática de travamento
 //  - Sensores de linha com histerese, filtro anti-ruído e estatísticas ao vivo
 //  - Frenagem eletromagnética ativa na borda + fuga direcional + anti-quina
-//  - Máquina de estados de combate: abertura, ataque com anti-empate,
+//  - Máquina de estados de combate: abertura, ataque com recuo e investida,
 //    recuperação rápida em leque e patrulha em arco
 //  - Console serial de bancada compilado apenas quando DEBUG_ATIVO == true
 // ============================================================================
@@ -61,13 +61,14 @@ const int VEL_PATRULHA_INT = 120;
 const int VEL_FUGA_RECUO   = 255;
 const int VEL_FUGA_RECUO_SUAVE = 210;
 const int VEL_FUGA_GIRO    = 230;
+const int VEL_RECUO_IMPULSO = 200;  // Recuo curto e reto para ganhar embalo
 const int TRIM_ESQ_PCT     = 100;  // Ajuste entre 70..100 se o robô puxar de lado
 const int TRIM_DIR_PCT     = 100;
 
 // ----------------------------------------------------------------------------
 // Temporizações de Combate (todas em milissegundos, sem delay() no loop)
 // ----------------------------------------------------------------------------
-const unsigned long TEMPO_ESPERA_INICIAL_MS  = 5000;  // 5s oficiais (troque para 2000 em testes)
+const unsigned long TEMPO_ESPERA_INICIAL_MS  = 2000;  // 2s de espera inicial
 const unsigned long TEMPO_ABERTURA_MS        = 160;
 const unsigned long TEMPO_FREIO_BORDA_MS     = 40;    // Frenagem ativa antes de reverter
 const unsigned long TEMPO_RECUO_SIMPLES_MS   = 175;
@@ -81,8 +82,12 @@ const unsigned long TRAVA_LONGE_MS           = 150;   // Memória curta do alvo 
 const unsigned long TEMPO_RECUPERACAO_MS     = 220;   // Meio-ciclo da varredura estreita pós-perda
 const unsigned long TEMPO_VARREDURA_MAX_MS   = 1400;  // Tempo girando antes de patrulhar em arco
 const unsigned long TEMPO_PATRULHA_MS        = 350;   // Duração da patrulha em arco pelo dojô
-const unsigned long TEMPO_DESATOLAR_GATILHO_MS = 1100;// Empurrão travado -> manobra de torção
-const unsigned long TEMPO_DESATOLAR_PULSO_MS = 140;
+const unsigned long TEMPO_TRAVADO_AVANCO_MS  = 700;   // Sem reduzir distância durante avanço
+const unsigned long TEMPO_TRAVADO_CONTATO_MS = 900;   // Empurrão travado em contato próximo
+const unsigned long TEMPO_RECUO_IMPULSO_MS   = 180;   // Andadinha curta para trás
+const unsigned long TEMPO_RECUO_PAUSA_MS     = 35;    // Pausa breve na reversão (evita pico de corrente)
+const int           MARGEM_PROGRESSO_CM      = 3;     // Queda mínima de distância que indica avanço real
+const int           MARGEM_AFASTAMENTO_CM    = 6;     // Afastamento que reinicia referência de distância
 const unsigned long JANELA_PANICO_MS         = 1200;  // Janela para detectar quina repetida
 
 // ----------------------------------------------------------------------------
@@ -102,7 +107,7 @@ enum EstadoBot : uint8_t {
   ESTADO_BUSCA_PATRULHA,
   ESTADO_RECUPERACAO_ALVO,
   ESTADO_ATAQUE,
-  ESTADO_ATAQUE_DESATOLAR,
+  ESTADO_ATAQUE_RECUO,
   ESTADO_FUGA_FREIO,
   ESTADO_FUGA_RECUO,
   ESTADO_FUGA_GIRO,
@@ -152,7 +157,6 @@ unsigned long travaAtualMs   = TRAVA_LONGE_MS;
 // Controle tático de busca, fuga e anti-empate
 bool          girarParaDireita   = true;
 bool          patrulhaParaDir    = true;
-bool          desatolarDir       = true;
 bool          fugaEsqAtiva       = false;
 bool          fugaDirAtiva       = false;
 unsigned long recuoDuracaoMs     = TEMPO_RECUO_SIMPLES_MS;
@@ -160,8 +164,8 @@ unsigned long giroDuracaoMs      = TEMPO_GIRO_SIMPLES_MS;
 unsigned long ultimaFugaMs       = 0;
 uint8_t       contadorPanicoBorda = 0;
 
-bool          emContatoProximo   = false;
-unsigned long inicioContatoMs    = 0;
+int           distRefAtaque        = DIST_SEM_ALVO;
+unsigned long inicioSemProgressoMs = 0;
 
 // Estatísticas e telemetria
 unsigned long contCiclos       = 0;
@@ -365,7 +369,7 @@ void atualizarRadar(unsigned long agoraMs) {
 
     if (alvoNoAlcance) {
       if (hitsAlvo < 2) hitsAlvo++;
-      bool jaEmAtaque = (estado == ESTADO_ATAQUE || estado == ESTADO_ATAQUE_DESATOLAR);
+      bool jaEmAtaque = (estado == ESTADO_ATAQUE || estado == ESTADO_ATAQUE_RECUO);
       if (jaEmAtaque || hitsAlvo >= 2) {
         if (!alvoTravado) totalAlvos++;
         alvoTravado  = true;
@@ -397,8 +401,9 @@ void atualizarRadar(unsigned long agoraMs) {
 void mudarEstado(EstadoBot novoEstado, unsigned long agoraMs) {
   estado         = novoEstado;
   inicioEstadoMs = agoraMs;
-  if (novoEstado != ESTADO_ATAQUE) {
-    emContatoProximo = false;
+  if (novoEstado == ESTADO_ATAQUE) {
+    distRefAtaque        = DIST_SEM_ALVO;
+    inicioSemProgressoMs = agoraMs;
   }
 }
 
@@ -454,7 +459,7 @@ void atualizarLed(unsigned long agoraMs) {
 
   switch (estado) {
     case ESTADO_ATAQUE:
-    case ESTADO_ATAQUE_DESATOLAR:
+    case ESTADO_ATAQUE_RECUO:
       digitalWrite(LED_STATUS, HIGH);
       break;
     case ESTADO_FUGA_FREIO:
@@ -482,7 +487,7 @@ const __FlashStringHelper* nomeEstado(EstadoBot e) {
     case ESTADO_BUSCA_PATRULHA:   return F("PATRULHA");
     case ESTADO_RECUPERACAO_ALVO: return F("RECUPERA");
     case ESTADO_ATAQUE:           return F("ATAQUE");
-    case ESTADO_ATAQUE_DESATOLAR: return F("DESATOLA");
+    case ESTADO_ATAQUE_RECUO:     return F("RECUO_ATK");
     case ESTADO_FUGA_FREIO:       return F("FUGA_FREIO");
     case ESTADO_FUGA_RECUO:       return F("FUGA_RECUO");
     case ESTADO_FUGA_GIRO:        return F("FUGA_GIRO");
@@ -593,7 +598,7 @@ void atualizarTelemetria(unsigned long agoraMs) {
 #endif
 
 // ----------------------------------------------------------------------------
-// Inicialização e Contagem Regressiva Oficial de 5 Segundos
+// Inicialização e Contagem Regressiva de 2 Segundos
 // ----------------------------------------------------------------------------
 void setup() {
   pinMode(IN1, OUTPUT);
@@ -618,10 +623,10 @@ void setup() {
     unsigned long agoraMs   = millis();
     unsigned long decorrido = agoraMs - inicioEspera;
 
-    unsigned long periodoBlink = 500;
-    if (decorrido > 4000)      periodoBlink = 65;
-    else if (decorrido > 3000) periodoBlink = 125;
-    else if (decorrido > 1500) periodoBlink = 250;
+    unsigned long periodoBlink = 400;
+    if (decorrido > (TEMPO_ESPERA_INICIAL_MS * 4UL) / 5UL)       periodoBlink = 65;
+    else if (decorrido > (TEMPO_ESPERA_INICIAL_MS * 3UL) / 5UL)  periodoBlink = 125;
+    else if (decorrido > (TEMPO_ESPERA_INICIAL_MS * 3UL) / 10UL) periodoBlink = 250;
 
     digitalWrite(LED_STATUS, ((decorrido / periodoBlink) % 2) == 0 ? HIGH : LOW);
 
@@ -776,27 +781,34 @@ void loop() {
 
       motores(VEL_ATAQUE, VEL_ATAQUE);
 
-      if (alvoPerto) {
-        if (!emContatoProximo) {
-          emContatoProximo = true;
-          inicioContatoMs  = agoraMs;
-        } else if ((unsigned long)(agoraMs - inicioContatoMs) >= TEMPO_DESATOLAR_GATILHO_MS) {
-          desatolarDir = !desatolarDir;
-          mudarEstado(ESTADO_ATAQUE_DESATOLAR, agoraMs);
+      if (alvoNoAlcance) {
+        if (distRefAtaque == DIST_SEM_ALVO ||
+            distFiltrada <= (distRefAtaque - MARGEM_PROGRESSO_CM) ||
+            distFiltrada >= (distRefAtaque + MARGEM_AFASTAMENTO_CM)) {
+          distRefAtaque        = distFiltrada;
+          inicioSemProgressoMs = agoraMs;
+        } else {
+          unsigned long limiteTravadoMs = alvoPerto ? TEMPO_TRAVADO_CONTATO_MS : TEMPO_TRAVADO_AVANCO_MS;
+          if ((unsigned long)(agoraMs - inicioSemProgressoMs) >= limiteTravadoMs) {
+            mudarEstado(ESTADO_ATAQUE_RECUO, agoraMs);
+          }
         }
-      } else {
-        emContatoProximo = false;
       }
       break;
 
-    case ESTADO_ATAQUE_DESATOLAR:
-      // Torção assimétrica de alto torque para quebrar trava frontal/rampa do oponente
-      if (desatolarDir) motores(VEL_ATAQUE, 155);
-      else              motores(155, VEL_ATAQUE);
-
-      if (tempoNoEstado >= TEMPO_DESATOLAR_PULSO_MS) {
-        if (alvoTravado) mudarEstado(ESTADO_ATAQUE, agoraMs);
-        else             mudarEstado(ESTADO_RECUPERACAO_ALVO, agoraMs);
+    case ESTADO_ATAQUE_RECUO:
+      // Pausa breve -> andadinha reta para trás -> pausa breve -> investida no mesmo alvo
+      if (tempoNoEstado < TEMPO_RECUO_PAUSA_MS) {
+        parar();
+      } else if (tempoNoEstado < (TEMPO_RECUO_PAUSA_MS + TEMPO_RECUO_IMPULSO_MS)) {
+        motores(-VEL_RECUO_IMPULSO, -VEL_RECUO_IMPULSO);
+      } else if (tempoNoEstado < (TEMPO_RECUO_PAUSA_MS * 2UL + TEMPO_RECUO_IMPULSO_MS)) {
+        parar();
+      } else {
+        alvoTravado  = true;
+        ultimoAlvoMs = agoraMs;
+        travaAtualMs = TRAVA_IMPACTO_MS;
+        mudarEstado(ESTADO_ATAQUE, agoraMs);
       }
       break;
 

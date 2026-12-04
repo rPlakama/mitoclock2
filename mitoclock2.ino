@@ -14,7 +14,7 @@
 // ============================================================================
 
 // ATENÇÃO: true só na bancada; SEMPRE false no combate!
-#define DEBUG_ATIVO true
+#define DEBUG_ATIVO false
 #define DEBUG_BAUD  9600
 
 // ----------------------------------------------------------------------------
@@ -34,8 +34,8 @@
 // ----------------------------------------------------------------------------
 // Calibração dos Sensores de Linha (PRETO = alto | BRANCO = baixo)
 // ----------------------------------------------------------------------------
-const int     LIMITE_ESQ        = 300;
-const int     LIMITE_DIR        = 160;
+const int     LIMITE_ESQ        = 360;
+const int     LIMITE_DIR        = 192;
 const int     HISTERESE_LINHA   = 25;   // Banda morta para evitar oscilação na borda
 const uint8_t FILTRO_LINHA_HITS = 2;    // Leituras seguidas acima do limite para confirmar borda
 
